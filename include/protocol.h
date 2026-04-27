@@ -3,52 +3,27 @@
 
 #include <sys/types.h>
 
-// 普通命令参数统一使用固定长度数组。
-// 这样做的好处是协议大小固定，客户端和服务端都容易收发。
+/* 普通命令参数统一使用固定长度数组，便于双方按固定结构体长度收发。 */
 #define CMD_DATA_LEN 256
 
-// 文件名也统一使用固定长度数组。
+/* 文件名同样使用固定长度数组，避免协议层出现动态长度处理。 */
 #define FILE_NAME_LEN 256
 
-// JWT 令牌使用固定长度字符数组保存。
-// 这样客户端和服务端都可以直接按结构体完整收发。
-#define TOKEN_LEN 1024
+/* token 字符串长度上限。当前第四期实现中，512 字节已经足够。 */
+#define TOKEN_LEN 512
 
-// 一次性传输票据也使用固定长度字符数组保存。
-// 当前实现直接复用 JWT 字符串格式，所以长度和 TOKEN_LEN 保持一致。
-#define TRANSFER_TICKET_LEN 1024
-
-// 传输连接会直接携带完整虚拟路径。
-// 路径字段单独给更大的空间，避免和普通命令参数混在一起。
-#define FULL_PATH_LEN 512
-
-// paths.file_name 在数据库中的上限是 30。
-// 客户端和服务端共用这个限制，避免运行到 SQL 插入阶段才暴露错误。
+/* 虚拟文件系统中单个名字的长度上限，客户端和服务端共用这套限制。 */
 #define MAX_VFS_NAME_LEN 30
 
-// 用户会话上下文。
-// 一个客户端连接对应一份独立的会话状态，
-// 后续目录切换、上传下载都依赖这里保存的上下文信息。
+/* 用户会话上下文，目录切换和文件传输都依赖这里保存的状态。 */
 typedef struct{
-    int user_id;//用户 ID，登录后才有值
-    char current_path[256];//当前虚拟路径
-    int current_dir_id;//当前所在目录的节点 ID，根目录约定为 0
+    int user_id;                 /* 用户 ID，登录成功后才有有效值 */
+    char current_path[256];      /* 当前虚拟路径 */
+    int current_dir_id;          /* 当前目录节点 ID，根目录约定为 0 */
 }ClientContext;
 
-// 连接角色枚举。
-// 新连接建立后，客户端会先告诉服务端：
-// 这条连接是控制连接，还是传输连接。
-typedef enum {
-    CONN_ROLE_INVALID = 0,
-    CONN_ROLE_CTRL = 1,
-    CONN_ROLE_TRANSFER = 2,
-} conn_role_t;
 
-
-// 命令类型枚举。
-// 客户端发命令时写入这个编号。
-// 服务端收命令时读取这个编号。
-// 这样双方不需要每次都重复传完整字符串去判断命令。
+/* 命令类型枚举，客户端和服务端通过该编号区分具体命令。 */
 typedef enum {
     CMD_TYPE_INVALID = 0, // 非法命令，或者暂时无法识别的命令
     CMD_TYPE_PWD,         // 查看当前虚拟路径
@@ -63,21 +38,18 @@ typedef enum {
     CMD_TYPE_REPLY,       // 服务端返回的普通文本响应
     CMD_TYPE_LOGIN,       // 登录命令
     CMD_TYPE_REGISTER,    // 注册命令
+    CMD_TYPE_AUTH,        // 传输连接认证命令
+    CMD_TYPE_TOKEN,       // 服务端返回 token 的命令
 } cmd_type_t;
 
-// 普通命令结构体。
-// 这个结构体负责传输：
-// 1. 普通命令的参数
-// 2. 服务端返回的文本消息
+/* 普通命令结构体，既用于发送普通命令，也用于返回文本响应。 */
 typedef struct {
     int cmd_type;              // 命令类型，对应上面的 cmd_type_t
     int data_len;              // data 里真正有效的字符串长度
     char data[CMD_DATA_LEN];   // 命令参数，或者普通文本响应
 } command_packet_t;
 
-// 文件传输结构体。
-// 上传和下载都需要知道文件名、总大小、断点位置。
-// 所以把这些字段统一放进一个结构体里，双方协议就统一了。
+/* 文件传输结构体，上传和下载共用这一套元数据。 */
 typedef struct {
     int cmd_type;                  // 当前是 puts 还是 gets
     int data_len;                  // file_name 中有效的字符串长度
@@ -87,38 +59,22 @@ typedef struct {
     char hash[65];                 // 文件内容的 sha256 哈希值，64 字节 + 1 字节 '\0'
 } file_packet_t;
 
-// 连接初始化结构体。
-// 客户端每次新建连接后，第一件事就是发它。
-// 服务端通过这里的 role 判断后续应该走哪条处理分支。
+/* 传输连接认证结构体，独立传输连接建立后首先发送这一包。 */
 typedef struct {
-    int role;                      // 连接角色，对应 conn_role_t
-} conn_init_packet_t;
+    int cmd_type;                      // 固定为 CMD_TYPE_AUTH
+    int transfer_cmd;                  // 本次真实要执行的命令，通常是 puts 或 gets
+    int data_len;                      // current_path 中有效字符串长度
+    char current_path[CMD_DATA_LEN];   // 客户端主连接当前所在虚拟路径
+    char token[TOKEN_LEN];             // 登录成功后服务端签发的 token
+} auth_packet_t;
 
-// 传输连接认证结构体。
-// 客户端先在控制连接上申请一次性传输票据。
-// 传输线程真正建立新连接后，只需要把这张票据发给服务端即可。
+/* token 返回结构体，登录成功后服务端会额外发送给客户端保存。 */
 typedef struct {
-    char ticket[TRANSFER_TICKET_LEN];  // 一次性传输票据
-} transfer_auth_packet_t;
-
-// 登录响应结构体。
-// 登录成功时，服务端除了告诉客户端“登录成功”，
-// 还需要把 user_id 和 JWT 一起返回。
-typedef struct {
-    int success;                   // 1 表示登录成功，0 表示失败
-    int user_id;                   // 登录成功后的用户 id
-    char message[CMD_DATA_LEN];    // 给客户端显示的提示信息
-    char token[TOKEN_LEN];         // 登录成功后返回的 JWT
-} auth_reply_packet_t;
-
-// 一次性传输票据响应结构体。
-// puts/gets 在控制连接上先申请票据，
-// 服务端返回这类响应，客户端拿到成功结果后再启动传输线程。
-typedef struct {
-    int success;                               // 1 表示申请成功，0 表示失败
-    char message[CMD_DATA_LEN];                // 给客户端显示的提示信息
-    char ticket[TRANSFER_TICKET_LEN];          // 申请成功后返回的一次性传输票据
-} transfer_ticket_reply_packet_t;
+    int cmd_type;                  // 固定为 CMD_TYPE_TOKEN
+    int is_ok;                     // 1 表示有有效 token，0 表示没有
+    int data_len;                  // token 中有效字符串长度
+    char token[TOKEN_LEN];         // token 正文
+} token_packet_t;
 
 /**
  * @brief  把命令字符串转换成命令枚举值
@@ -167,45 +123,6 @@ void init_command_packet(command_packet_t *packet, cmd_type_t type, const char *
 void init_file_packet(file_packet_t *packet, cmd_type_t type, const char *file_name, off_t file_size, off_t offset, const char *hash);
 
 /**
- * @brief  初始化连接初始化结构体
- * @param  packet 要被填写的结构体地址
- * @param  role 连接角色
- * @return 无
- */
-void init_conn_init_packet(conn_init_packet_t *packet, conn_role_t role);
-
-/**
- * @brief  初始化传输认证结构体
- * @param  packet 要被填写的结构体地址
- * @param  ticket 一次性传输票据，可以传 NULL
- * @return 无
- */
-void init_transfer_auth_packet(transfer_auth_packet_t *packet, const char *ticket);
-
-/**
- * @brief  初始化登录响应结构体
- * @param  packet 要被填写的结构体地址
- * @param  success 是否成功
- * @param  user_id 登录成功后的用户 id
- * @param  message 提示信息，可以传 NULL
- * @param  token JWT 字符串，可以传 NULL
- * @return 无
- */
-void init_auth_reply_packet(auth_reply_packet_t *packet, int success, int user_id,
-                            const char *message, const char *token);
-
-/**
- * @brief  初始化一次性传输票据响应结构体
- * @param  packet 要被填写的结构体地址
- * @param  success 是否成功
- * @param  message 提示信息，可以传 NULL
- * @param  ticket 一次性传输票据，可以传 NULL
- * @return 无
- */
-void init_transfer_ticket_reply_packet(transfer_ticket_reply_packet_t *packet,
-                                       int success, const char *message, const char *ticket);
-
-/**
  * @brief  发送一个完整的普通命令结构体
  * @param  fd socket 文件描述符
  * @param  packet 要发送的结构体地址
@@ -238,67 +155,54 @@ int send_file_packet(int fd, const file_packet_t *packet);
 int recv_file_packet(int fd, file_packet_t *packet);
 
 /**
- * @brief  发送一个完整的连接初始化结构体
+ * @brief  初始化传输连接认证结构体
+ * @param  packet 要被填写的结构体地址
+ * @param  transfer_cmd 本次真实要执行的命令类型
+ * @param  current_path 当前虚拟路径
+ * @param  token token 字符串
+ * @return 无
+ */
+void init_auth_packet(auth_packet_t *packet, cmd_type_t transfer_cmd, const char *current_path, const char *token);
+
+/**
+ * @brief  发送一个完整的传输连接认证结构体
  * @param  fd socket 文件描述符
  * @param  packet 要发送的结构体地址
  * @return 成功返回 0，失败返回 -1
  */
-int send_conn_init_packet(int fd, const conn_init_packet_t *packet);
+int send_auth_packet(int fd, const auth_packet_t *packet);
 
 /**
- * @brief  接收一个完整的连接初始化结构体
+ * @brief  接收一个完整的传输连接认证结构体
  * @param  fd socket 文件描述符
  * @param  packet 用于保存结果的结构体地址
  * @return 成功时返回接收字节数，失败返回 <= 0 或 -1
  */
-int recv_conn_init_packet(int fd, conn_init_packet_t *packet);
+int recv_auth_packet(int fd, auth_packet_t *packet);
 
 /**
- * @brief  发送一个完整的传输认证结构体
+ * @brief  初始化 token 返回结构体
+ * @param  packet 要被填写的结构体地址
+ * @param  token token 字符串，可以传 NULL
+ * @param  is_ok 是否有效，1 表示有效，0 表示无效
+ * @return 无
+ */
+void init_token_packet(token_packet_t *packet, const char *token, int is_ok);
+
+/**
+ * @brief  发送一个完整的 token 返回结构体
  * @param  fd socket 文件描述符
  * @param  packet 要发送的结构体地址
  * @return 成功返回 0，失败返回 -1
  */
-int send_transfer_auth_packet(int fd, const transfer_auth_packet_t *packet);
+int send_token_packet(int fd, const token_packet_t *packet);
 
 /**
- * @brief  接收一个完整的传输认证结构体
+ * @brief  接收一个完整的 token 返回结构体
  * @param  fd socket 文件描述符
  * @param  packet 用于保存结果的结构体地址
  * @return 成功时返回接收字节数，失败返回 <= 0 或 -1
  */
-int recv_transfer_auth_packet(int fd, transfer_auth_packet_t *packet);
-
-/**
- * @brief  发送一个完整的登录响应结构体
- * @param  fd socket 文件描述符
- * @param  packet 要发送的结构体地址
- * @return 成功返回 0，失败返回 -1
- */
-int send_auth_reply_packet(int fd, const auth_reply_packet_t *packet);
-
-/**
- * @brief  接收一个完整的登录响应结构体
- * @param  fd socket 文件描述符
- * @param  packet 用于保存结果的结构体地址
- * @return 成功时返回接收字节数，失败返回 <= 0 或 -1
- */
-int recv_auth_reply_packet(int fd, auth_reply_packet_t *packet);
-
-/**
- * @brief  发送一个完整的一次性传输票据响应结构体
- * @param  fd socket 文件描述符
- * @param  packet 要发送的结构体地址
- * @return 成功返回 0，失败返回 -1
- */
-int send_transfer_ticket_reply_packet(int fd, const transfer_ticket_reply_packet_t *packet);
-
-/**
- * @brief  接收一个完整的一次性传输票据响应结构体
- * @param  fd socket 文件描述符
- * @param  packet 用于保存结果的结构体地址
- * @return 成功时返回接收字节数，失败返回 <= 0 或 -1
- */
-int recv_transfer_ticket_reply_packet(int fd, transfer_ticket_reply_packet_t *packet);
+int recv_token_packet(int fd, token_packet_t *packet);
 
 #endif

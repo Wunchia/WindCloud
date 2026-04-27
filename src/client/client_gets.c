@@ -1,25 +1,112 @@
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <string.h>
+#include <stdlib.h>
+#include <pthread.h>
 #include "client_command_handle.h"
 #include "client_socket.h"
 #include "protocol.h"
 #include "log.h"
 
 #define BUFFER_SIZE 4096
+#define CLIENT_BASE_DIR "../test/client_files"
+#define CLIENT_MAX_PATH_LEN 1024
 
+/**
+ * @brief  后台下载线程使用的参数集合
+ * @param  arg 本次下载的文件名
+ * @param  current_path 客户端主连接当前所在的逻辑路径
+ * @param  token 登录成功后主连接保存的 JWT
+ * @param  server_ip 服务端 IP，供独立传输线程重新建连
+ * @param  server_port 服务端端口，供独立传输线程重新建连
+ * @return 无
+ */
 typedef struct {
-    char server_ip[64];
-    char server_port[64];
-    char ticket[TRANSFER_TICKET_LEN];
-    char file_name[FILE_NAME_LEN];
-} GetsTask;
+    char arg[FILE_NAME_LEN];         /* 本次下载的文件名 */
+    char current_path[CMD_DATA_LEN]; /* 当前逻辑路径，服务端据此恢复 current_dir_id */
+    char token[TOKEN_LEN];           /* 登录成功后拿到的 token */
+    char server_ip[64];              /* 服务端 IP */
+    char server_port[32];            /* 服务端端口 */
+} ClientTransferArgs;
+
+/**
+ * @brief  获取客户端本地测试文件目录
+ * @return 成功时返回可用目录字符串，失败时退回默认 CLIENT_BASE_DIR
+ */
+static const char *get_client_base_dir(void) {
+    /* 第一步：优先尝试“从 bin 目录启动”时能直接访问到的默认路径。 */
+    if (access(CLIENT_BASE_DIR, F_OK) == 0) {
+        return CLIENT_BASE_DIR;
+    }
+
+    /* 第二步：如果程序从项目根目录启动，则使用 ./test/client_files。 */
+    if (access("./test/client_files", F_OK) == 0) {
+        return "./test/client_files";
+    }
+
+    /* 第三步：两种启动方式都没有探测成功时，退回默认相对路径。 */
+    return CLIENT_BASE_DIR;
+}
+
+/**
+ * @brief  确保客户端本地测试文件目录存在
+ * @param  base_dir 输出参数，用来保存最终目录路径
+ * @param  size base_dir 缓冲区大小
+ * @return 成功返回 0，失败返回 -1
+ */
+static int ensure_client_base_dir(char *base_dir, size_t size) {
+    struct stat st;
+    const char *dir = get_client_base_dir();
+
+    /* 第一步：把最终选中的客户端本地测试目录复制到输出缓冲区。 */
+    if (snprintf(base_dir, size, "%s", dir) >= (int)size) {
+        return -1;
+    }
+
+    /* 第二步：目录已经存在时，确认它确实是一个目录。 */
+    if (stat(base_dir, &st) == 0) {
+        return S_ISDIR(st.st_mode) ? 0 : -1;
+    }
+
+    /* 第三步：目录不存在时，现场创建它。 */
+    if (mkdir(base_dir, 0777) == -1 && errno != EEXIST) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/**
+ * @brief  根据文件名拼接客户端本地文件完整路径
+ * @param  full_path 输出参数，用来保存最终完整路径
+ * @param  size full_path 缓冲区大小
+ * @param  file_name 文件名
+ * @return 成功返回 0，失败返回 -1
+ */
+static int build_client_file_path(char *full_path, size_t size, const char *file_name) {
+    char base_dir[CLIENT_MAX_PATH_LEN] = {0};
+
+    /* 第一步：文件名为空时，无法继续拼接本地路径。 */
+    if (file_name == NULL) {
+        return -1;
+    }
+
+    /* 第二步：先保证客户端本地测试目录可用。 */
+    if (ensure_client_base_dir(base_dir, sizeof(base_dir)) != 0) {
+        return -1;
+    }
+
+    /* 第三步：把“目录 + 文件名”拼成最终的本地完整路径。 */
+    if (snprintf(full_path, size, "%s/%s", base_dir, file_name) >= (int)size) {
+        return -1;
+    }
+
+    return 0;
+}
 
 /**
  * @brief  保证把一段数据完整写入本地文件
@@ -31,8 +118,7 @@ typedef struct {
 static int write_file_full(int fd, const char *buf, int len) {
     int total = 0;
 
-    // 普通 write 可能一次只写入部分字节。
-    // 下载时必须保证本轮收到的网络数据全部写进文件，否则文件内容会错位。
+    /* 循环写入，直到本次缓冲区内的数据全部进入本地文件。 */
     while (total < len) {
         int ret = write(fd, buf + total, len - total);
         if (ret <= 0) {
@@ -45,44 +131,56 @@ static int write_file_full(int fd, const char *buf, int len) {
 }
 
 /**
- * @brief  在传输连接上执行真正的下载流程
- * @param  sock_fd 传输连接 fd
+ * @brief  在独立传输连接上执行一次 gets 下载
+ * @param  sock_fd 独立传输连接 fd
  * @param  arg 用户输入的文件名
  * @return 成功返回 0，失败返回 -1 或 0
  */
 static int run_gets_transfer(int sock_fd, const char *arg) {
+    command_packet_t cmd_packet;
     file_packet_t server_file_packet;
     struct stat st;
     off_t local_size = 0;
     off_t request_offset = 0;
     int local_file_exists = 0;
-    file_packet_t client_file_packet;
     int fd = -1;
+    char local_path[CLIENT_MAX_PATH_LEN] = {0};
     char buf[BUFFER_SIZE];
-    off_t remaining = 0;
 
-    LOG_INFO("客户端传输线程开始下载文件，文件=%s", arg);
+    /* 第一步：发送 gets 命令，让服务端进入下载流程。 */
+    init_command_packet(&cmd_packet, CMD_TYPE_GETS, arg);
+    if (send_command_packet(sock_fd, &cmd_packet) == -1) {
+        printf("发送下载命令失败\n");
+        LOG_ERROR("发送下载命令失败，文件=%s", arg);
+        return 0;
+    }
 
-    // 传输连接的前置认证已经完成。
-    // 到这里开始，服务端会直接回一个 file_packet_t。
+    /* 第二步：接收服务端返回的文件基础信息。 */
     if (recv_file_packet(sock_fd, &server_file_packet) <= 0) {
         printf("接收文件信息失败\n");
         LOG_WARN("接收下载文件信息失败，文件=%s", arg);
         return 0;
     }
 
+    /* file_size 小于 0 表示服务端没有找到目标文件。 */
     if (server_file_packet.file_size < 0) {
-        printf("服务器文件不存在或无法下载\n");
-        LOG_WARN("服务端文件不存在或无法下载，文件=%s", arg);
+        printf("服务器文件不存在\n");
+        LOG_WARN("服务端文件不存在，文件=%s", arg);
         return 0;
     }
 
-    // 第一步：检查本地是否已经存在同名文件，并计算续传偏移。
-    if (stat(arg, &st) == 0) {
+    /* 第三步：拼接客户端本地路径，并检查是否已存在同名文件。 */
+    if (build_client_file_path(local_path, sizeof(local_path), arg) != 0) {
+        printf("拼接本地文件路径失败\n");
+        return -1;
+    }
+
+    if (stat(local_path, &st) == 0) {
         local_size = st.st_size;
         local_file_exists = 1;
     }
 
+    /* 根据本地文件大小和服务端文件大小，计算本次请求的起始偏移量。 */
     if (local_size < server_file_packet.file_size) {
         request_offset = local_size;
     } else if (local_file_exists && local_size == server_file_packet.file_size) {
@@ -91,13 +189,9 @@ static int run_gets_transfer(int sock_fd, const char *arg) {
         request_offset = 0;
     }
 
-    LOG_DEBUG("下载断点信息，文件=%s，本地大小=%lld，服务端大小=%lld，偏移=%lld",
-              arg,
-              (long long)local_size,
-              (long long)server_file_packet.file_size,
-              (long long)request_offset);
+    file_packet_t client_file_packet;
 
-    // 第二步：把客户端本地已经拥有的数据长度告诉服务端。
+    /* 第四步：把客户端期望的续传偏移发送给服务端。 */
     init_file_packet(&client_file_packet,
                      CMD_TYPE_GETS,
                      arg,
@@ -111,50 +205,52 @@ static int run_gets_transfer(int sock_fd, const char *arg) {
         return -1;
     }
 
+    /* 本地文件已经完整时，无需重复接收文件内容。 */
     if (local_file_exists && request_offset == server_file_packet.file_size) {
         printf("文件已存在且完整，无需下载。\n");
-        LOG_INFO("下载已跳过，本地文件完整，文件=%s，大小=%lld",
-                 arg,
-                 (long long)server_file_packet.file_size);
+        LOG_INFO("下载已跳过，本地文件完整，文件=%s，大小=%lld", arg, (long long)server_file_packet.file_size);
         return 0;
     }
 
-    // 第三步：准备本地文件句柄，开始接收文件内容。
-    fd = open(arg, O_WRONLY | O_CREAT, 0666);
+    /* 第五步：打开或创建本地文件，准备写入下载数据。 */
+    fd = open(local_path, O_WRONLY | O_CREAT, 0666);
     if (fd == -1) {
         perror("创建文件失败");
-        LOG_ERROR("创建本地文件失败，文件=%s，错误码=%d", arg, errno);
+        LOG_ERROR("创建本地文件失败，文件=%s，本地路径=%s，错误码=%d", arg, local_path, errno);
         return -1;
     }
 
+    /* 如果本次从头开始下载，需要先清空旧文件内容。 */
     if (request_offset == 0) {
         if (ftruncate(fd, 0) == -1) {
             perror("清空旧文件失败");
-            LOG_ERROR("截断本地文件失败，文件=%s，错误码=%d", arg, errno);
+            LOG_ERROR("截断本地文件失败，文件=%s，本地路径=%s，错误码=%d", arg, local_path, errno);
             close(fd);
             return -1;
         }
     }
 
+    /* 第六步：把文件指针移动到本次续传应该开始写入的位置。 */
     if (lseek(fd, request_offset, SEEK_SET) == -1) {
         perror("移动文件指针失败");
-        LOG_ERROR("定位本地文件失败，文件=%s，偏移=%lld，错误码=%d",
+        LOG_ERROR("定位本地文件失败，文件=%s，本地路径=%s，偏移=%lld，错误码=%d",
                   arg,
+                  local_path,
                   (long long)request_offset,
                   errno);
         close(fd);
         return -1;
     }
 
-    remaining = server_file_packet.file_size - request_offset;
-
-    // 第四步：循环接收网络数据并写入本地文件。
+    /* 第七步：循环接收服务端文件内容，并顺序写入本地文件。 */
+    off_t remaining = server_file_packet.file_size - request_offset;
     while (remaining > 0) {
         int once = BUFFER_SIZE;
         if (remaining < BUFFER_SIZE) {
             once = (int)remaining;
         }
 
+        /* 每次严格接收 once 字节，保持客户端和服务端的文件协议一致。 */
         if (recv_full(sock_fd, buf, once) <= 0) {
             printf("下载中断，已经保留当前进度。\n");
             LOG_WARN("下载中断，文件=%s，已保存=%lld，总大小=%lld",
@@ -165,9 +261,10 @@ static int run_gets_transfer(int sock_fd, const char *arg) {
             return 0;
         }
 
+        /* 把刚收到的数据完整写入本地文件。 */
         if (write_file_full(fd, buf, once) == -1) {
             perror("写入本地文件失败");
-            LOG_ERROR("写入本地文件失败，文件=%s，错误码=%d", arg, errno);
+            LOG_ERROR("写入本地文件失败，文件=%s，本地路径=%s，错误码=%d", arg, local_path, errno);
             close(fd);
             return -1;
         }
@@ -175,6 +272,7 @@ static int run_gets_transfer(int sock_fd, const char *arg) {
         remaining -= once;
     }
 
+    /* 第八步：全部接收完成后关闭文件并输出结果。 */
     close(fd);
     printf("下载成功: %s (%ld 字节)\n", arg, (long)server_file_packet.file_size);
     LOG_INFO("下载成功，文件=%s，大小=%lld", arg, (long long)server_file_packet.file_size);
@@ -183,82 +281,85 @@ static int run_gets_transfer(int sock_fd, const char *arg) {
 
 /**
  * @brief  下载线程入口函数
- * @param  arg 线程参数，实际类型为 GetsTask*
+ * @param  arg 实际上传入的是 ClientTransferArgs*
  * @return 线程退出时返回 NULL
  */
 static void *gets_thread_func(void *arg) {
-    GetsTask *task = (GetsTask *)arg;
-    int sock_fd = 0;
-    conn_init_packet_t init_packet;
-    transfer_auth_packet_t auth_packet;
+    ClientTransferArgs *transfer_args = (ClientTransferArgs *)arg;
+    int sock_fd = -1;
+    auth_packet_t auth_packet;
 
-    // 传输线程自己建立一条新连接。
-    init_socket(&sock_fd, task->server_ip, task->server_port);
-
-    // 第一步：告诉服务端这是一条传输连接。
-    init_conn_init_packet(&init_packet, CONN_ROLE_TRANSFER);
-    if (send_conn_init_packet(sock_fd, &init_packet) == -1) {
-        printf("发送传输连接初始化信息失败\n");
-        close(sock_fd);
-        free(task);
+    /* 线程参数为空时，当前线程无法继续工作。 */
+    if (transfer_args == NULL) {
         return NULL;
     }
 
-    // 第二步：把控制连接预先申请到的一次性票据发给服务端。
-    init_transfer_auth_packet(&auth_packet, task->ticket);
-    if (send_transfer_auth_packet(sock_fd, &auth_packet) == -1) {
+    /* 第一步：建立独立传输连接。 */
+    init_socket(&sock_fd, transfer_args->server_ip, transfer_args->server_port);
+
+    /* 第二步：发送认证包，让服务端恢复用户身份和当前目录。 */
+    init_auth_packet(&auth_packet, CMD_TYPE_GETS, transfer_args->current_path, transfer_args->token);
+    if (send_auth_packet(sock_fd, &auth_packet) == -1) {
         printf("发送下载认证信息失败\n");
         close(sock_fd);
-        free(task);
+        free(transfer_args);
         return NULL;
     }
 
-    // 第三步：进入真正的下载逻辑。
-    run_gets_transfer(sock_fd, task->file_name);
+    /* 第三步：在独立传输连接上完成下载协议。 */
+    run_gets_transfer(sock_fd, transfer_args->arg);
 
+    /* 第四步：关闭连接并释放线程参数。 */
     close(sock_fd);
-    free(task);
+    free(transfer_args);
     return NULL;
 }
 
 /**
- * @brief  处理 gets 命令，启动一个独立传输线程执行下载
- * @param  state 客户端统一状态结构体
+ * @brief  处理 gets 命令，启动独立下载线程
+ * @param  ctx 客户端上下文
  * @param  arg 用户输入的文件名
  * @return 成功返回 0，失败返回 -1
  */
-int handle_gets_command(ClientState *state, const char *arg) {
-    GetsTask *task = NULL;
+int handle_gets_command(ClientAppContext *ctx, const char *arg) {
     pthread_t tid;
+    ClientTransferArgs *transfer_args = NULL;
+    int ret = 0;
 
-    task = (GetsTask *)calloc(1, sizeof(GetsTask));
-    if (task == NULL) {
-        printf("创建下载任务失败\n");
+    if (ctx == NULL || arg == NULL) {
         return -1;
     }
 
-    // 先通过控制连接向服务端申请一次性传输票据。
-    // 申请成功后，下载线程才真正建立独立传输连接。
-    if (request_transfer_ticket(state, CMD_TYPE_GETS, arg, task->ticket, sizeof(task->ticket)) != 0) {
-        free(task);
+    /* 客户端只有在主连接已经登录、并且保存了 token 时才允许启动长命令。 */
+    if (!ctx->is_logged_in || ctx->token[0] == '\0') {
+        printf("请先登录后再下载文件。\n");
         return -1;
     }
 
-    // 再把主线程里的共享状态复制一份给传输线程，
-    // 这样后面下载线程就不需要长期持有锁。
-    pthread_mutex_lock(&state->lock);
-    snprintf(task->server_ip, sizeof(task->server_ip), "%s", state->server_ip);
-    snprintf(task->server_port, sizeof(task->server_port), "%s", state->server_port);
-    pthread_mutex_unlock(&state->lock);
-    snprintf(task->file_name, sizeof(task->file_name), "%s", arg);
+    /* 第一步：分配独立线程参数，保存本次下载所需的全部上下文。 */
+    transfer_args = (ClientTransferArgs *)calloc(1, sizeof(ClientTransferArgs));
+    if (transfer_args == NULL) {
+        return -1;
+    }
 
-    if (pthread_create(&tid, NULL, gets_thread_func, task) != 0) {
+    /* 第二步：复制文件名、路径、token 和服务端地址。 */
+    strncpy(transfer_args->arg, arg, sizeof(transfer_args->arg) - 1);
+    strncpy(transfer_args->current_path, ctx->current_path, sizeof(transfer_args->current_path) - 1);
+    strncpy(transfer_args->token, ctx->token, sizeof(transfer_args->token) - 1);
+    strncpy(transfer_args->server_ip, ctx->server_ip, sizeof(transfer_args->server_ip) - 1);
+    strncpy(transfer_args->server_port, ctx->server_port, sizeof(transfer_args->server_port) - 1);
+
+    /* 第三步：创建后台下载线程，主线程继续保留给短命令使用。 */
+    ret = pthread_create(&tid, NULL, gets_thread_func, transfer_args);
+    if (ret != 0) {
+        free(transfer_args);
         printf("创建下载线程失败\n");
-        free(task);
         return -1;
     }
 
+    /* 第四步：将线程设置为分离状态。 */
     pthread_detach(tid);
-    printf("下载任务已启动。\n");
+    printf("已启动下载任务: %s\n", arg);
+    LOG_INFO("客户端已启动独立下载线程，文件=%s，当前路径=%s", arg, ctx->current_path);
     return 0;
 }
